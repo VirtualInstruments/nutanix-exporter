@@ -11,9 +11,11 @@ package nutanix
 
 import (
 	//	"os"
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -54,6 +56,41 @@ type Nutanix struct {
 // collection, such as the cluster UUID lookup behind a health-only scrape.
 func (g *Nutanix) SetCollectionAccounting(enabled bool) {
 	g.collectionAccounting = enabled
+}
+
+// The Error*_C counters and the last-error string describe device collections, so a
+// request made outside one - the cluster UUID lookup behind a health scrape - has to
+// leave them alone. Otherwise such a lookup could clear a collection's real error
+// just before the health scrape reports it, or raise an error counter for a
+// collection that never failed.
+func (g *Nutanix) incConnTimeout() {
+	if g.collectionAccounting {
+		IncConnTimeout(g.url)
+	}
+}
+
+func (g *Nutanix) incDNSFailure() {
+	if g.collectionAccounting {
+		IncDNSFailure(g.url)
+	}
+}
+
+func (g *Nutanix) incException() {
+	if g.collectionAccounting {
+		IncException(g.url)
+	}
+}
+
+func (g *Nutanix) setLastError(format string, args ...interface{}) {
+	if g.collectionAccounting {
+		SetLastError(g.url, fmt.Sprintf(format, args...))
+	}
+}
+
+func (g *Nutanix) clearLastError() {
+	if g.collectionAccounting {
+		ClearLastError(g.url)
+	}
 }
 
 // markCmd records the outcome of one request against the section's health state.
@@ -111,63 +148,90 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 		_url += "?" + p.params.Encode()
 	}
 
+	// The clock starts before the request is built: building it can fail, and that
+	// attempt belongs to this collection too.
+	start := time.Now()
+
 	req, err := http.NewRequest(reqType, _url, strings.NewReader(body))
 	if err != nil {
 		log.Errorf("failed to create request; error=%v\n", err)
+		// Nothing left the process, but recording nothing at all let a collection
+		// whose every request failed this way - a malformed host, say - be booked as
+		// a clean success, because it looked like a collection that made no requests.
+		g.incException()
+		g.setLastError("Failed to build request for '%s': %s", g.url, err.Error())
+		g.markCmd(start, false)
 		return nil, err
 	}
 	//req.Header.Set("Content-Type", "text/JSON")
 
 	req.SetBasicAuth(g.username, g.password)
 
-	start := time.Now()
 	resp, err := netClient.Do(req)
 	if err != nil {
 		log.Errorf("failed to execute request; error=%v\n", err)
 		// heuristics for health and detailed error messages
 		if strings.Contains(strings.ToLower(err.Error()), "timeout") {
-			IncConnTimeout(g.url)
-			SetLastError(g.url, fmt.Sprintf("Connection timeout - device '%s' not responding. Check network connectivity and ensure the Prism Central is accessible.", g.url))
+			g.incConnTimeout()
+			g.setLastError("Connection timeout - device '%s' not responding. Check network connectivity and ensure the Prism Central is accessible.", g.url)
 		} else if strings.Contains(strings.ToLower(err.Error()), "no such host") {
-			IncDNSFailure(g.url)
-			SetLastError(g.url, fmt.Sprintf("DNS lookup failed - unable to resolve hostname for '%s'. Verify the endpoint URL is correct.", g.url))
+			g.incDNSFailure()
+			g.setLastError("DNS lookup failed - unable to resolve hostname for '%s'. Verify the endpoint URL is correct.", g.url)
 		} else if strings.Contains(strings.ToLower(err.Error()), "connection refused") {
-			IncException(g.url)
-			SetLastError(g.url, fmt.Sprintf("Connection refused by '%s'. Verify the Prism Central service is running and the port is correct.", g.url))
+			g.incException()
+			g.setLastError("Connection refused by '%s'. Verify the Prism Central service is running and the port is correct.", g.url)
 		} else if strings.Contains(strings.ToLower(err.Error()), "certificate") || strings.Contains(strings.ToLower(err.Error()), "tls") {
-			IncException(g.url)
-			SetLastError(g.url, fmt.Sprintf("TLS/Certificate error connecting to '%s'. Check certificate configuration.", g.url))
+			g.incException()
+			g.setLastError("TLS/Certificate error connecting to '%s'. Check certificate configuration.", g.url)
 		} else {
-			IncException(g.url)
-			SetLastError(g.url, fmt.Sprintf("Failed to connect to '%s': %s", g.url, err.Error()))
+			g.incException()
+			g.setLastError("Failed to connect to '%s': %s", g.url, err.Error())
 		}
 		g.markCmd(start, false)
 		return nil, err
 	}
 
 	if resp.StatusCode >= 400 {
+		resp.Body.Close()
 		log.Errorf("error status from server; status=%v code=%v\n", resp.Status, resp.StatusCode)
 		// Set detailed error message based on HTTP status code
 		switch resp.StatusCode {
 		case 401:
-			SetLastError(g.url, fmt.Sprintf("Authentication failed (HTTP 401) - invalid username or password for endpoint '%s'.", g.url))
+			g.setLastError("Authentication failed (HTTP 401) - invalid username or password for endpoint '%s'.", g.url)
 		case 403:
-			SetLastError(g.url, fmt.Sprintf("Access forbidden (HTTP 403) - insufficient permissions for endpoint '%s'. Check user role and permissions.", g.url))
+			g.setLastError("Access forbidden (HTTP 403) - insufficient permissions for endpoint '%s'. Check user role and permissions.", g.url)
 		case 404:
-			SetLastError(g.url, fmt.Sprintf("Resource not found (HTTP 404) - API endpoint not available at '%s'. Verify API version compatibility.", g.url))
+			g.setLastError("Resource not found (HTTP 404) - API endpoint not available at '%s'. Verify API version compatibility.", g.url)
 		case 429:
-			SetLastError(g.url, fmt.Sprintf("Rate limited (HTTP 429) by endpoint '%s'. Too many requests - will retry.", g.url))
+			g.setLastError("Rate limited (HTTP 429) by endpoint '%s'. Too many requests - will retry.", g.url)
 		case 500, 502, 503, 504:
-			SetLastError(g.url, fmt.Sprintf("Server error (HTTP %d) from '%s'. The Prism Central may be overloaded or experiencing issues.", resp.StatusCode, g.url))
+			g.setLastError("Server error (HTTP %d) from '%s'. The Prism Central may be overloaded or experiencing issues.", resp.StatusCode, g.url)
 		default:
-			SetLastError(g.url, fmt.Sprintf("HTTP error %d from '%s': %s", resp.StatusCode, g.url, resp.Status))
+			g.setLastError("HTTP error %d from '%s': %s", resp.StatusCode, g.url, resp.Status)
 		}
 		g.markCmd(start, false)
 		return nil, fmt.Errorf("error status received")
 	}
 
+	// Do returns as soon as the response headers arrive, so the body transfer is
+	// still ahead of us. Read it here, while the clock is running. Left to the
+	// caller's decode it fell outside DeviceCmdExecDuration and was charged instead
+	// to the exporter's own processing time, which inflated the response-processing
+	// durations derived from it - most visibly on large /vms pages. Buffering also
+	// returns the connection to the pool whether or not the caller closes the body.
+	payload, readErr := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if readErr != nil {
+		log.Errorf("failed to read response body; error=%v\n", readErr)
+		g.incException()
+		g.setLastError("Failed to read response from '%s': %s", g.url, readErr.Error())
+		g.markCmd(start, false)
+		return nil, readErr
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(payload))
+
 	// Clear any previous error on success
-	ClearLastError(g.url)
+	g.clearLastError()
 	g.markCmd(start, true)
 	return resp, nil
 }

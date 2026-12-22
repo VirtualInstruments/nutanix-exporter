@@ -368,3 +368,135 @@ func TestClientWithoutCollectionAccounting(t *testing.T) {
 	assert.Equal(t, uint64(1), h.successDeviceCmd)
 	assert.Equal(t, uint64(40000), h.totalSuccessCollectionDurationUS)
 }
+
+// A request that cannot even be built is still an attempt made for the collection.
+// Recording nothing left a collection whose every request failed this way looking
+// like a collection that simply made no requests, which was booked as a success.
+func TestUnbuildableRequestIsCountedAsFailure(t *testing.T) {
+	resetHealth()
+
+	// An invalid port makes http.NewRequest fail before anything is sent.
+	const badURL = "http://127.0.0.1:bad"
+	api := NewNutanix(badURL, "user", "pass", 5)
+
+	require.True(t, MarkCollectionStart(badURL))
+	_, err := api.makeV2Request("GET", "/cluster/", nil)
+	require.Error(t, err)
+	MarkCollectionEnd(badURL, true, 10*time.Millisecond)
+
+	h := getHealth(badURL)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	assert.Equal(t, uint64(1), h.failedAPICalls, "the attempt is counted")
+	assert.Equal(t, uint64(1), h.errException, "and classified as an exception")
+	assert.Equal(t, uint64(0), h.successDeviceCmd, "the collection is not a success")
+	assert.Equal(t, uint64(1), h.failureDeviceCmd, "it failed: every request it made failed")
+	assert.NotEmpty(t, h.lastError, "and the reason is reported")
+}
+
+// The Error*_C counters and the last error describe device collections. A request
+// made outside one must not touch them - least of all clear the error a health
+// scrape is about to report.
+func TestOutOfBandRequestsLeaveErrorStateAlone(t *testing.T) {
+	t.Run("a failed lookup raises no error counter", func(t *testing.T) {
+		resetHealth()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer server.Close()
+
+		api := NewNutanix(server.URL, "user", "pass", 5)
+		api.SetCollectionAccounting(false)
+		_, err := api.GetClusterUUID()
+		require.Error(t, err)
+
+		h := getHealth(server.URL)
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+
+		assert.Equal(t, uint64(1), h.failedAPICalls, "it is still visible per call")
+		assert.Equal(t, uint64(0), h.errException)
+		assert.Equal(t, uint64(0), h.errConnTimeout)
+		assert.Equal(t, uint64(0), h.errDNSFailure)
+		assert.Empty(t, h.lastError, "the collection's error state is untouched")
+	})
+
+	t.Run("a successful lookup does not clear a collection's error", func(t *testing.T) {
+		resetHealth()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"uuid": "cluster-uuid-123"}`))
+		}))
+		defer server.Close()
+
+		// the last data collection failed, and the health scrape should report it
+		SetLastError(server.URL, "Connection refused by the device")
+
+		api := NewNutanix(server.URL, "user", "pass", 5)
+		api.SetCollectionAccounting(false)
+		_, err := api.GetClusterUUID()
+		require.NoError(t, err)
+
+		assert.Equal(t, "Connection refused by the device", GetLastError(server.URL))
+	})
+
+	t.Run("a collection's own requests still report errors", func(t *testing.T) {
+		resetHealth()
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer server.Close()
+
+		api := NewNutanix(server.URL, "user", "pass", 5)
+		_, err := api.GetClusterUUID()
+		require.Error(t, err)
+
+		assert.Contains(t, GetLastError(server.URL), "HTTP 401")
+	})
+}
+
+// http.Client.Do returns once the response headers are in. Timing that stopped
+// there left the body transfer out of the device's query time and charged it to
+// the exporter's own processing instead.
+func TestBodyTransferIsCountedAsQueryTime(t *testing.T) {
+	resetHealth()
+
+	const bodyDelay = 120 * time.Millisecond
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush() // headers are in; the body is still to come
+		time.Sleep(bodyDelay)
+		_, _ = w.Write([]byte(`{"uuid": "cluster-uuid-123"}`))
+	}))
+	defer server.Close()
+
+	section := server.URL
+	api := NewNutanix(server.URL, "user", "pass", 5)
+
+	require.True(t, MarkCollectionStart(section))
+	start := time.Now()
+	uuid, err := api.GetClusterUUID()
+	require.NoError(t, err)
+	assert.Equal(t, "cluster-uuid-123", uuid)
+	MarkCollectionEnd(section, true, time.Since(start))
+
+	s := scrapeSection(t, section)
+	queryUS := s["nutanix_exporter_TotalSuccessDeviceCmdExecDuration_US"]
+	collectionUS := s["nutanix_exporter_TotalSuccessDeviceCollectionDuration_US"]
+
+	assert.GreaterOrEqual(t, queryUS, float64(bodyDelay/time.Microsecond),
+		"the wait for the body is time spent on the device, not exporter overhead")
+	assert.LessOrEqual(t, queryUS, collectionUS,
+		"and it still fits inside the collection")
+
+	// which is what keeps the CAPI processing figure honest
+	avgOverhead, _, _ := capiOverheads(s)
+	assert.GreaterOrEqual(t, avgOverhead, float64(0))
+	assert.Less(t, avgOverhead, float64(bodyDelay/time.Microsecond),
+		"a slow body must not show up as response processing time")
+}
