@@ -1,38 +1,87 @@
 package nutanix
 
 import (
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// ExporterHealth keeps exporter self-health counters and durations.
+// requestInterval is the wall-clock window of a single HTTP request to Prism.
+type requestInterval struct {
+	start time.Time
+	end   time.Time
+}
+
+// maxTrackedIntervals bounds the per-collection request windows kept in memory
+// before they are merged. Merging is amortised by raising the threshold to twice
+// the merged length, so a collection issuing one request per VM stays cheap.
+const maxTrackedIntervals = 1024
+
+// ExporterHealth keeps exporter self-health counters and durations for one section.
+//
+// # Accounting model
+//
+// CAPI reads these counters with "device command" meaning one collection of the
+// device for one poll cycle, not one HTTP request. Every quantity its collection
+// health formulas divide therefore has to move in lockstep: a completed
+// collection advances exactly one of the success/failure triples
+// (DeviceCommand_C, DeviceCmdExecDuration_US, DeviceCollectionDuration_US).
+//
+// Within a single collection:
+//
+//	DeviceCollectionDuration_US = wall-clock duration of the collection
+//	DeviceCmdExecDuration_US    = wall-clock time that collection spent waiting on
+//	                              the device, i.e. the union of its request windows
+//	                              clipped to the collection. Requests run up to
+//	                              maxParallelRequests at a time, so summing request
+//	                              durations would exceed the collection itself.
+//
+// Collection >= query holds by construction, so the response processing overhead
+// CAPI derives as (collection - query) can never be negative. Failed requests are
+// part of the same union, so their time is never left unattributed.
+//
+// Only MarkCollectionEnd advances the exported collection counters, and it does so
+// under the lock, so a health scrape landing in the middle of a collection sees
+// whole poll cycles only - never a query duration whose collection duration has
+// not been booked yet.
+//
+// Individual HTTP requests are counted in apiRequests*, which are diagnostics and
+// take no part in the CAPI formulas.
 type ExporterHealth struct {
 	mu sync.RWMutex
 
-	// counters (monotonic)
+	// error counters (monotonic)
 	errConnTimeout            uint64
 	errCollectionStillRunning uint64
 	errException              uint64
 	errDNSFailure             uint64
-	successDeviceCmd          uint64
-	failureDeviceCmd          uint64
-	totalPollCycles           uint64
-	successfulPCCallNoErrors  uint64
-	failedCollections         uint64
 
-	// durations (microseconds, totals)
+	// per-collection counters (monotonic), one increment per completed collection
+	successDeviceCmd         uint64
+	failureDeviceCmd         uint64
+	totalPollCycles          uint64
+	successfulPCCallNoErrors uint64
+	failedCollections        uint64
+
+	// per-collection durations (microseconds, totals)
 	totalSuccessCmdExecDurationUS    uint64
 	totalFailureCmdExecDurationUS    uint64
 	totalSuccessCollectionDurationUS uint64
 	totalFailureCollectionDurationUS uint64
 
-	// internal state
-	activeCollections int
-	// Track command durations at collection start to calculate incremental duration per collection
-	cmdExecDurationAtCollectionStart uint64 // Success command duration when collection started
-	failureCmdExecDurationAtStart    uint64 // Failure command duration when collection started
+	// raw HTTP request counters (diagnostics only)
+	successAPICalls uint64
+	failedAPICalls  uint64
+
+	// in-flight collection state, never exported
+	collectionActive    bool
+	collectionStartedAt time.Time
+	inFlightIntervals   []requestInterval
+	inFlightMergeAt     int
+	inFlightSuccessReq  uint64
+	inFlightFailureReq  uint64
 
 	// Detailed error message for CAPI reporting
 	lastError string
@@ -62,21 +111,74 @@ func getHealth(section string) *ExporterHealth {
 // Exposed Prometheus descriptors - all include cluster_uuid, uuid, and section labels
 var (
 	descErrConnTimeout                   = prometheus.NewDesc("nutanix_exporter_ErrorPCNoDataConnectionTimeout_C", "Exporter: connection timeouts encountered while calling Prism API", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descErrCollectionStillRunning        = prometheus.NewDesc("nutanix_exporter_ErrorPCNoDataCollectionStillRunning_C", "Exporter: collection overlap occurrences", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descErrCollectionStillRunning        = prometheus.NewDesc("nutanix_exporter_ErrorPCNoDataCollectionStillRunning_C", "Exporter: poll cycles skipped because the previous collection was still running", []string{"cluster_uuid", "uuid", "section"}, nil)
 	descErrException                     = prometheus.NewDesc("nutanix_exporter_ErrorPCNoDataException_C", "Exporter: generic errors while calling Prism API", []string{"cluster_uuid", "uuid", "section"}, nil)
 	descErrDNSFailure                    = prometheus.NewDesc("nutanix_exporter_ErrorPCNoDataDNSLookupFailure_C", "Exporter: DNS lookup failures", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descSuccessDeviceCmd                 = prometheus.NewDesc("nutanix_exporter_SuccessDeviceCommand_C", "Exporter: successful device/API commands", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descTotalSuccessCmdExecDurationUS    = prometheus.NewDesc("nutanix_exporter_TotalSuccessDeviceCmdExecDuration_US", "Exporter: total duration of successful API commands (microseconds)", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descTotalSuccessCollectionDurationUS = prometheus.NewDesc("nutanix_exporter_TotalSuccessDeviceCollectionDuration_US", "Exporter: total duration of successful collections (microseconds). Represents command execution time + processing overhead (response parsing, metric formatting, etc.). Always >= TotalSuccessDeviceCmdExecDuration_US.", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descFailureDeviceCmd                 = prometheus.NewDesc("nutanix_exporter_FailureDeviceCommand_C", "Exporter: failed device/API commands", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descTotalFailureCmdExecDurationUS    = prometheus.NewDesc("nutanix_exporter_TotalFailureDeviceCmdExecDuration_US", "Exporter: total duration of failed API commands (microseconds)", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descTotalFailureCollectionDurationUS = prometheus.NewDesc("nutanix_exporter_TotalFailureDeviceCollectionDuration_US", "Exporter: total duration of failed collections (microseconds). Represents command execution time + processing overhead. Always >= TotalFailureDeviceCmdExecDuration_US.", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descTotalPollCycles                  = prometheus.NewDesc("nutanix_exporter_TotalPollCycles_C", "Exporter: total poll cycles (cumulative counter, increments per completed collection)", []string{"cluster_uuid", "uuid", "section"}, nil)
-	descSuccessfulPCCallNoErrors         = prometheus.NewDesc("nutanix_exporter_SuccessfulPCCallNoErrors_C", "Exporter: successful poll cycles with no errors", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descSuccessDeviceCmd                 = prometheus.NewDesc("nutanix_exporter_SuccessDeviceCommand_C", "Exporter: collections completed successfully (one device command per poll cycle, not per HTTP request)", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descTotalSuccessCmdExecDurationUS    = prometheus.NewDesc("nutanix_exporter_TotalSuccessDeviceCmdExecDuration_US", "Exporter: time successful collections spent waiting on the Prism API (microseconds); union of their request windows, so always <= TotalSuccessDeviceCollectionDuration_US", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descTotalSuccessCollectionDurationUS = prometheus.NewDesc("nutanix_exporter_TotalSuccessDeviceCollectionDuration_US", "Exporter: total wall-clock duration of successful collections (microseconds). Query time plus processing overhead (response parsing, metric formatting, etc.). Always >= TotalSuccessDeviceCmdExecDuration_US.", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descFailureDeviceCmd                 = prometheus.NewDesc("nutanix_exporter_FailureDeviceCommand_C", "Exporter: collections that failed (one device command per poll cycle, not per HTTP request)", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descTotalFailureCmdExecDurationUS    = prometheus.NewDesc("nutanix_exporter_TotalFailureDeviceCmdExecDuration_US", "Exporter: time failed collections spent waiting on the Prism API (microseconds); union of their request windows, so always <= TotalFailureDeviceCollectionDuration_US", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descTotalFailureCollectionDurationUS = prometheus.NewDesc("nutanix_exporter_TotalFailureDeviceCollectionDuration_US", "Exporter: total wall-clock duration of failed collections (microseconds). Query time plus processing overhead. Always >= TotalFailureDeviceCmdExecDuration_US.", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descTotalPollCycles                  = prometheus.NewDesc("nutanix_exporter_TotalPollCycles_C", "Exporter: poll cycles seen (cumulative). Counts every collection request, including those skipped because the previous collection was still running, so SuccessDeviceCommand_C + FailureDeviceCommand_C <= TotalPollCycles_C.", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descSuccessfulPCCallNoErrors         = prometheus.NewDesc("nutanix_exporter_SuccessfulPCCallNoErrors_C", "Exporter: collections that completed with no failed API request", []string{"cluster_uuid", "uuid", "section"}, nil)
 	descFailedCollections                = prometheus.NewDesc("nutanix_exporter_FailedCollections_C", "Exporter: failed collection attempts", []string{"cluster_uuid", "uuid", "section"}, nil)
+	// Per-call counters, for diagnostics; not part of the CAPI collection health formulas.
+	// Named after the same counters in translator-otel/restapi-receiver-common, which the
+	// v4 receiver exports as restapi_receiver_SuccessAPICalls_C / _FailedAPICalls_C.
+	descSuccessAPICalls = prometheus.NewDesc("nutanix_exporter_SuccessAPICalls_C", "Exporter: individual successful HTTP requests to the Prism API (diagnostic; a collection issues many)", []string{"cluster_uuid", "uuid", "section"}, nil)
+	descFailedAPICalls  = prometheus.NewDesc("nutanix_exporter_FailedAPICalls_C", "Exporter: individual failed HTTP requests to the Prism API (diagnostic; a collection issues many)", []string{"cluster_uuid", "uuid", "section"}, nil)
 	// Collection error metric with detailed error message for CAPI
 	descCollErrors = prometheus.NewDesc("nutanix_exporter_coll_errors", "Exporter: collection errors with detailed message", []string{"cluster_uuid", "uuid", "section", "error_msg", "collector"}, nil)
 )
+
+// healthDescs lists every descriptor the health collectors can emit.
+var healthDescs = []*prometheus.Desc{
+	descErrConnTimeout,
+	descErrCollectionStillRunning,
+	descErrException,
+	descErrDNSFailure,
+	descSuccessDeviceCmd,
+	descTotalSuccessCmdExecDurationUS,
+	descTotalSuccessCollectionDurationUS,
+	descFailureDeviceCmd,
+	descTotalFailureCmdExecDurationUS,
+	descTotalFailureCollectionDurationUS,
+	descTotalPollCycles,
+	descSuccessfulPCCallNoErrors,
+	descFailedCollections,
+	descSuccessAPICalls,
+	descFailedAPICalls,
+	descCollErrors,
+}
+
+// emit writes this section's health metrics. The caller must hold h.mu for reading.
+func (h *ExporterHealth) emit(ch chan<- prometheus.Metric, clusterUUID, uuid, section string) {
+	counter := func(desc *prometheus.Desc, v uint64) {
+		ch <- prometheus.MustNewConstMetric(desc, prometheus.CounterValue, float64(v), clusterUUID, uuid, section)
+	}
+
+	counter(descErrConnTimeout, h.errConnTimeout)
+	counter(descErrCollectionStillRunning, h.errCollectionStillRunning)
+	counter(descErrException, h.errException)
+	counter(descErrDNSFailure, h.errDNSFailure)
+	counter(descSuccessDeviceCmd, h.successDeviceCmd)
+	counter(descTotalSuccessCmdExecDurationUS, h.totalSuccessCmdExecDurationUS)
+	counter(descTotalSuccessCollectionDurationUS, h.totalSuccessCollectionDurationUS)
+	counter(descFailureDeviceCmd, h.failureDeviceCmd)
+	counter(descTotalFailureCmdExecDurationUS, h.totalFailureCmdExecDurationUS)
+	counter(descTotalFailureCollectionDurationUS, h.totalFailureCollectionDurationUS)
+	counter(descTotalPollCycles, h.totalPollCycles)
+	counter(descSuccessfulPCCallNoErrors, h.successfulPCCallNoErrors)
+	counter(descFailedCollections, h.failedCollections)
+	counter(descSuccessAPICalls, h.successAPICalls)
+	counter(descFailedAPICalls, h.failedAPICalls)
+
+	// Emit collection error metric with detailed error message if present
+	if h.lastError != "" {
+		ch <- prometheus.MustNewConstMetric(descCollErrors, prometheus.GaugeValue, 1, clusterUUID, uuid, section, h.lastError, "nutanix")
+	}
+}
 
 // ExporterHealthCollector exposes ExporterHealth as Prometheus metrics
 type ExporterHealthCollector struct{ section, uuid, clusterUUID string }
@@ -86,20 +188,9 @@ func NewExporterHealthCollector(section, uuid, clusterUUID string) *ExporterHeal
 }
 
 func (c *ExporterHealthCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- descErrConnTimeout
-	ch <- descErrCollectionStillRunning
-	ch <- descErrException
-	ch <- descErrDNSFailure
-	ch <- descSuccessDeviceCmd
-	ch <- descTotalSuccessCmdExecDurationUS
-	ch <- descTotalSuccessCollectionDurationUS
-	ch <- descFailureDeviceCmd
-	ch <- descTotalFailureCmdExecDurationUS
-	ch <- descTotalFailureCollectionDurationUS
-	ch <- descTotalPollCycles
-	ch <- descSuccessfulPCCallNoErrors
-	ch <- descFailedCollections
-	ch <- descCollErrors
+	for _, d := range healthDescs {
+		ch <- d
+	}
 }
 
 func (c *ExporterHealthCollector) Collect(ch chan<- prometheus.Metric) {
@@ -107,123 +198,174 @@ func (c *ExporterHealthCollector) Collect(ch chan<- prometheus.Metric) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 
-	// All metrics now include cluster_uuid, uuid, and section labels (in that order)
-	ch <- prometheus.MustNewConstMetric(descErrConnTimeout, prometheus.CounterValue, float64(h.errConnTimeout), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descErrCollectionStillRunning, prometheus.CounterValue, float64(h.errCollectionStillRunning), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descErrException, prometheus.CounterValue, float64(h.errException), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descErrDNSFailure, prometheus.CounterValue, float64(h.errDNSFailure), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descSuccessDeviceCmd, prometheus.CounterValue, float64(h.successDeviceCmd), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descTotalSuccessCmdExecDurationUS, prometheus.CounterValue, float64(h.totalSuccessCmdExecDurationUS), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descTotalSuccessCollectionDurationUS, prometheus.CounterValue, float64(h.totalSuccessCollectionDurationUS), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descFailureDeviceCmd, prometheus.CounterValue, float64(h.failureDeviceCmd), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descTotalFailureCmdExecDurationUS, prometheus.CounterValue, float64(h.totalFailureCmdExecDurationUS), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descTotalFailureCollectionDurationUS, prometheus.CounterValue, float64(h.totalFailureCollectionDurationUS), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descTotalPollCycles, prometheus.CounterValue, float64(h.totalPollCycles), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descSuccessfulPCCallNoErrors, prometheus.CounterValue, float64(h.successfulPCCallNoErrors), c.clusterUUID, c.uuid, c.section)
-	ch <- prometheus.MustNewConstMetric(descFailedCollections, prometheus.CounterValue, float64(h.failedCollections), c.clusterUUID, c.uuid, c.section)
-
-	// Emit collection error metric with detailed error message if present
-	if h.lastError != "" {
-		ch <- prometheus.MustNewConstMetric(descCollErrors, prometheus.GaugeValue, 1, c.clusterUUID, c.uuid, c.section, h.lastError, "nutanix")
-	}
-}
-
-// StartHealthTicker is deprecated - no longer used.
-// Poll cycles are now tracked based on actual collection completions in MarkCollectionEnd.
-// Each scrape request from the Prometheus receiver represents one poll cycle.
-// This function is kept for backward compatibility but does nothing.
-func StartHealthTicker(stopCh <-chan struct{}, intervalSeconds int) {
-	// Poll cycles are tracked automatically when MarkCollectionEnd is called
-	// No ticker needed - the exporter is reactive and only runs on scrape requests
+	// All metrics include cluster_uuid, uuid, and section labels (in that order)
+	h.emit(ch, c.clusterUUID, c.uuid, c.section)
 }
 
 // Helpers used by main and Nutanix client to record events
+
+// MarkCollectionStart opens a collection for the section. It reports false when a
+// collection is already running: that poll cycle is still counted, so it lowers the
+// ratio of completed collections to poll cycles instead of being invisible.
 func MarkCollectionStart(section string) bool {
 	h := getHealth(section)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.activeCollections > 0 {
+	if h.collectionActive {
 		h.errCollectionStillRunning++
+		h.totalPollCycles++
 		return false // Collection already active, don't start another
 	}
-	h.activeCollections++
-	// Capture command durations at collection start to calculate incremental duration
-	h.cmdExecDurationAtCollectionStart = h.totalSuccessCmdExecDurationUS
-	h.failureCmdExecDurationAtStart = h.totalFailureCmdExecDurationUS
+	h.collectionActive = true
+	h.collectionStartedAt = time.Now()
+	h.inFlightIntervals = h.inFlightIntervals[:0]
+	h.inFlightMergeAt = maxTrackedIntervals
+	h.inFlightSuccessReq = 0
+	h.inFlightFailureReq = 0
 	return true // Collection started successfully
 }
 
+// MarkCollectionEnd closes the collection opened by MarkCollectionStart and books
+// the whole poll cycle - counter, query duration and collection duration - into
+// either the success or the failure bucket, so the two never disagree.
+//
+// A collection counts as failed when the caller reports failure, or when it issued
+// requests and none of them succeeded (the device gave us nothing this cycle).
 func MarkCollectionEnd(section string, success bool, duration time.Duration) {
 	h := getHealth(section)
 	h.mu.Lock()
-	// Increment poll cycles - each completed collection is a poll cycle
-	// This tracks actual scrape/collection cycles from Prometheus receiver
+	defer h.mu.Unlock()
+
+	if !h.collectionActive {
+		// No collection was open; nothing to book.
+		return
+	}
+
+	if duration < 0 {
+		duration = 0
+	}
+	wallClockUS := uint64(duration / time.Microsecond)
+
+	// Time spent waiting on the device, clipped to the collection window so that it
+	// can never exceed the collection itself.
+	queryUS := unionDurationUS(h.inFlightIntervals, h.collectionStartedAt, h.collectionStartedAt.Add(duration))
+	if queryUS > wallClockUS {
+		queryUS = wallClockUS
+	}
+
+	totalRequests := h.inFlightSuccessReq + h.inFlightFailureReq
+	failed := !success || (totalRequests > 0 && h.inFlightSuccessReq == 0)
+
 	h.totalPollCycles++
-	if success {
-		wallClockDurationUS := uint64(duration / time.Microsecond)
-		// Calculate incremental command duration for this collection
-		// This is the sum of all API call durations that occurred during this collection
-		incrementalCmdDurationUS := h.totalSuccessCmdExecDurationUS - h.cmdExecDurationAtCollectionStart
-
-		// Collection duration = command execution time + processing overhead
-		// Processing overhead includes: response parsing, metric formatting, HTTP writing, etc.
-		// - Sequential calls: wall-clock >= command duration, so processing = wall-clock - command duration
-		// - Parallel calls: wall-clock < command duration (calls overlapped), so processing = wall-clock
-		var processingOverheadUS uint64
-		if wallClockDurationUS >= incrementalCmdDurationUS {
-			// Sequential: processing overhead = wall-clock - command duration
-			processingOverheadUS = wallClockDurationUS - incrementalCmdDurationUS
-		} else {
-			// Parallel: processing overhead = wall-clock (all API calls overlapped in time)
-			processingOverheadUS = wallClockDurationUS
-		}
-
-		// Collection duration = command execution time + processing overhead
-		collectionDurationUS := incrementalCmdDurationUS + processingOverheadUS
-		h.totalSuccessCollectionDurationUS += collectionDurationUS
-
-		h.successfulPCCallNoErrors++
-	} else {
-		wallClockDurationUS := uint64(duration / time.Microsecond)
-		// Calculate incremental failure command duration for this collection
-		incrementalFailureCmdDurationUS := h.totalFailureCmdExecDurationUS - h.failureCmdExecDurationAtStart
-
-		// Same logic for failed collections
-		var processingOverheadUS uint64
-		if wallClockDurationUS >= incrementalFailureCmdDurationUS {
-			// Sequential: processing overhead = wall-clock - command duration
-			processingOverheadUS = wallClockDurationUS - incrementalFailureCmdDurationUS
-		} else {
-			// Parallel: processing overhead = wall-clock (all API calls overlapped in time)
-			processingOverheadUS = wallClockDurationUS
-		}
-
-		// Collection duration = command execution time + processing overhead
-		collectionDurationUS := incrementalFailureCmdDurationUS + processingOverheadUS
-		h.totalFailureCollectionDurationUS += collectionDurationUS
-
+	if failed {
+		h.failureDeviceCmd++
 		h.failedCollections++
+		h.totalFailureCmdExecDurationUS += queryUS
+		h.totalFailureCollectionDurationUS += wallClockUS
+	} else {
+		h.successDeviceCmd++
+		h.totalSuccessCmdExecDurationUS += queryUS
+		h.totalSuccessCollectionDurationUS += wallClockUS
+		if h.inFlightFailureReq == 0 {
+			h.successfulPCCallNoErrors++
+		}
 	}
-	if h.activeCollections > 0 {
-		h.activeCollections--
+
+	h.collectionActive = false
+	h.inFlightIntervals = h.inFlightIntervals[:0]
+	h.inFlightSuccessReq = 0
+	h.inFlightFailureReq = 0
+}
+
+// MarkCmdSuccess records one successful HTTP request to Prism, given the wall-clock
+// window it occupied.
+func MarkCmdSuccess(section string, start, end time.Time) {
+	h := getHealth(section)
+	h.mu.Lock()
+	h.successAPICalls++
+	if h.collectionActive {
+		h.inFlightSuccessReq++
+		h.trackRequestLocked(start, end)
 	}
 	h.mu.Unlock()
 }
 
-func MarkCmdSuccess(section string, d time.Duration) {
+// MarkCmdFailure records one failed HTTP request to Prism. Its time is tracked
+// exactly like a successful one, so no query time is ever left out of the
+// collection it belongs to.
+func MarkCmdFailure(section string, start, end time.Time) {
 	h := getHealth(section)
 	h.mu.Lock()
-	h.successDeviceCmd++
-	h.totalSuccessCmdExecDurationUS += uint64(d / time.Microsecond)
+	h.failedAPICalls++
+	if h.collectionActive {
+		h.inFlightFailureReq++
+		h.trackRequestLocked(start, end)
+	}
 	h.mu.Unlock()
 }
 
-func MarkCmdFailure(section string, d time.Duration) {
-	h := getHealth(section)
-	h.mu.Lock()
-	h.failureDeviceCmd++
-	h.totalFailureCmdExecDurationUS += uint64(d / time.Microsecond)
-	h.mu.Unlock()
+// trackRequestLocked remembers a request window for the open collection. The caller
+// must hold h.mu.
+func (h *ExporterHealth) trackRequestLocked(start, end time.Time) {
+	if end.Before(start) {
+		end = start
+	}
+	h.inFlightIntervals = append(h.inFlightIntervals, requestInterval{start: start, end: end})
+	if len(h.inFlightIntervals) >= h.inFlightMergeAt {
+		h.inFlightIntervals = mergeIntervals(h.inFlightIntervals)
+		h.inFlightMergeAt = 2*len(h.inFlightIntervals) + maxTrackedIntervals
+	}
+}
+
+// mergeIntervals collapses overlapping windows, keeping the union they cover.
+func mergeIntervals(iv []requestInterval) []requestInterval {
+	if len(iv) < 2 {
+		return iv
+	}
+	sort.Slice(iv, func(i, j int) bool { return iv[i].start.Before(iv[j].start) })
+	merged := iv[:1]
+	for _, r := range iv[1:] {
+		last := &merged[len(merged)-1]
+		if r.start.After(last.end) {
+			merged = append(merged, r)
+			continue
+		}
+		if r.end.After(last.end) {
+			last.end = r.end
+		}
+	}
+	return merged
+}
+
+// unionDurationUS returns how much of [lo, hi] is covered by at least one request
+// window, in microseconds. Parallel requests are counted once.
+func unionDurationUS(iv []requestInterval, lo, hi time.Time) uint64 {
+	if len(iv) == 0 || !hi.After(lo) {
+		return 0
+	}
+
+	clipped := make([]requestInterval, 0, len(iv))
+	for _, r := range iv {
+		start, end := r.start, r.end
+		if start.Before(lo) {
+			start = lo
+		}
+		if end.After(hi) {
+			end = hi
+		}
+		if end.After(start) {
+			clipped = append(clipped, requestInterval{start: start, end: end})
+		}
+	}
+	if len(clipped) == 0 {
+		return 0
+	}
+
+	var total time.Duration
+	for _, r := range mergeIntervals(clipped) {
+		total += r.end.Sub(r.start)
+	}
+	return uint64(total / time.Microsecond)
 }
 
 func IncConnTimeout(section string) {
@@ -297,20 +439,9 @@ func NewAllSectionsHealthCollector() *AllSectionsHealthCollector {
 }
 
 func (c *AllSectionsHealthCollector) Describe(ch chan<- *prometheus.Desc) {
-	ch <- descErrConnTimeout
-	ch <- descErrCollectionStillRunning
-	ch <- descErrException
-	ch <- descErrDNSFailure
-	ch <- descSuccessDeviceCmd
-	ch <- descTotalSuccessCmdExecDurationUS
-	ch <- descTotalSuccessCollectionDurationUS
-	ch <- descFailureDeviceCmd
-	ch <- descTotalFailureCmdExecDurationUS
-	ch <- descTotalFailureCollectionDurationUS
-	ch <- descTotalPollCycles
-	ch <- descSuccessfulPCCallNoErrors
-	ch <- descFailedCollections
-	ch <- descCollErrors
+	for _, d := range healthDescs {
+		ch <- d
+	}
 }
 
 func (c *AllSectionsHealthCollector) Collect(ch chan<- prometheus.Metric) {
@@ -327,31 +458,11 @@ func (c *AllSectionsHealthCollector) Collect(ch chan<- prometheus.Metric) {
 		h := getHealth(section)
 		h.mu.RLock()
 
-		// Use stored cluster UUID if available, otherwise use empty string for cluster_uuid label to indicate unknown cluster
+		// Use stored cluster UUID if available, otherwise an empty cluster_uuid label
+		// indicates an unknown cluster
 		clusterUUID := h.clusterUUID
-		if clusterUUID == "" {
-			clusterUUID = ""
-		}
 		uuid := clusterUUID // Use same value for uuid label
-
-		ch <- prometheus.MustNewConstMetric(descErrConnTimeout, prometheus.CounterValue, float64(h.errConnTimeout), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descErrCollectionStillRunning, prometheus.CounterValue, float64(h.errCollectionStillRunning), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descErrException, prometheus.CounterValue, float64(h.errException), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descErrDNSFailure, prometheus.CounterValue, float64(h.errDNSFailure), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descSuccessDeviceCmd, prometheus.CounterValue, float64(h.successDeviceCmd), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descTotalSuccessCmdExecDurationUS, prometheus.CounterValue, float64(h.totalSuccessCmdExecDurationUS), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descTotalSuccessCollectionDurationUS, prometheus.CounterValue, float64(h.totalSuccessCollectionDurationUS), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descFailureDeviceCmd, prometheus.CounterValue, float64(h.failureDeviceCmd), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descTotalFailureCmdExecDurationUS, prometheus.CounterValue, float64(h.totalFailureCmdExecDurationUS), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descTotalFailureCollectionDurationUS, prometheus.CounterValue, float64(h.totalFailureCollectionDurationUS), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descTotalPollCycles, prometheus.CounterValue, float64(h.totalPollCycles), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descSuccessfulPCCallNoErrors, prometheus.CounterValue, float64(h.successfulPCCallNoErrors), clusterUUID, uuid, section)
-		ch <- prometheus.MustNewConstMetric(descFailedCollections, prometheus.CounterValue, float64(h.failedCollections), clusterUUID, uuid, section)
-
-		// Emit collection error metric with detailed error message if present
-		if h.lastError != "" {
-			ch <- prometheus.MustNewConstMetric(descCollErrors, prometheus.GaugeValue, 1, clusterUUID, uuid, section, h.lastError, "nutanix")
-		}
+		h.emit(ch, clusterUUID, uuid, section)
 
 		h.mu.RUnlock()
 	}

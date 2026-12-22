@@ -118,7 +118,6 @@ func main() {
 
 		// Single section mode - original behavior
 		section := sectionParam
-		collStart := time.Now()
 
 		log.Infof("Section: %s", section)
 		log.Debug("Create Nutanix instance")
@@ -161,28 +160,15 @@ func main() {
 			}
 		}
 
-		// Always track collection cycles (for both regular and health metrics)
-		// This ensures health metrics are updated even when collecting regular metrics
-		// Health metrics are only exposed when health=true is explicitly requested
-		started := nutanix.MarkCollectionStart(healthSectionKey)
-		if !started {
-			// Collection already running, return early without tracking end
-			// (MarkCollectionEnd should only be called for collections that actually started)
-			return
-		}
-
-		// Track collection success - starts as true, set to false on errors
-		collectionSuccess := true
-		defer func() {
-			nutanix.MarkCollectionEnd(healthSectionKey, collectionSuccess, time.Since(collStart))
-		}()
-
 		// Get cluster UUID for health metrics - this is needed for health tracking and should be done before any API calls
 		healthUUID := ""  //
 		clusterUUID := "" //
 		var nutanixAPI *nutanix.Nutanix
 
 		if healthOnly {
+			// A health scrape only reads the counters back out. It collects no device
+			// data, so it is not a poll cycle and must not be booked as a collection -
+			// doing so diluted the collection durations and inflated TotalPollCycles_C.
 			// For health-only requests, try to get cluster UUID
 			if ok {
 				// Check cache first (thread-safe)
@@ -230,14 +216,31 @@ func main() {
 			return
 		}
 
-		// Regular metrics collection (healthOnly is false)
+		// Regular metrics collection (healthOnly is false): this is the device
+		// collection for this poll cycle, so health accounting wraps it.
 		// Health metrics are tracked but not exposed - only register regular collectors
+		collStart := time.Now()
+		if !nutanix.MarkCollectionStart(healthSectionKey) {
+			// The previous collection for this section is still running.
+			// MarkCollectionStart has already recorded the poll cycle it could not
+			// serve; answer with an error rather than an empty 200 body.
+			log.Warnf("Collection already in progress for section '%s', skipping this scrape", section)
+			http.Error(w, fmt.Sprintf("Collection already in progress for section '%s'", section), http.StatusServiceUnavailable)
+			return
+		}
+
+		// Track collection success - starts as true, set to false on errors
+		collectionSuccess := true
+		defer func() {
+			nutanix.MarkCollectionEnd(healthSectionKey, collectionSuccess, time.Since(collStart))
+		}()
 
 		// Ensure Nutanix API client is created
 		if nutanixAPI == nil {
 			if !ok || *nutanixURL == "" {
 				// Section not found or missing config
 				log.Errorf("Cannot create Nutanix API client: missing configuration for section '%s'", section)
+				collectionSuccess = false
 				http.Error(w, fmt.Sprintf("Section '%s' not found in config", section), http.StatusNotFound)
 				return
 			}

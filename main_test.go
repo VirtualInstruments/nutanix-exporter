@@ -95,33 +95,6 @@ func TestHealthUUIDGeneration(t *testing.T) {
 	assert.Equal(t, "test-section", healthUUID)
 }
 
-func TestStartedTickersTracking(t *testing.T) {
-	// Reset global state
-	startedTickers = make(map[string]bool)
-
-	section1 := "section1"
-	section2 := "section2"
-
-	// First call should start ticker
-	if !startedTickers[section1] {
-		startedTickers[section1] = true
-	}
-	assert.True(t, startedTickers[section1])
-	assert.False(t, startedTickers[section2])
-
-	// Second call should not start ticker again
-	if !startedTickers[section1] {
-		startedTickers[section1] = true
-	}
-	assert.True(t, startedTickers[section1])
-
-	// Different section should start its own ticker
-	if !startedTickers[section2] {
-		startedTickers[section2] = true
-	}
-	assert.True(t, startedTickers[section2])
-}
-
 func TestConfigValidation(t *testing.T) {
 	// Test config structure
 	config := map[string]cluster{

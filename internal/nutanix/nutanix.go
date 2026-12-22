@@ -116,7 +116,7 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 			IncException(g.url)
 			SetLastError(g.url, fmt.Sprintf("Failed to connect to '%s': %s", g.url, err.Error()))
 		}
-		MarkCmdFailure(g.url, time.Since(start))
+		MarkCmdFailure(g.url, start, time.Now())
 		return nil, err
 	}
 
@@ -137,13 +137,13 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 		default:
 			SetLastError(g.url, fmt.Sprintf("HTTP error %d from '%s': %s", resp.StatusCode, g.url, resp.Status))
 		}
-		MarkCmdFailure(g.url, time.Since(start))
+		MarkCmdFailure(g.url, start, time.Now())
 		return nil, fmt.Errorf("error status received")
 	}
 
 	// Clear any previous error on success
 	ClearLastError(g.url)
-	MarkCmdSuccess(g.url, time.Since(start))
+	MarkCmdSuccess(g.url, start, time.Now())
 	return resp, nil
 }
 

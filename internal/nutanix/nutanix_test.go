@@ -39,8 +39,22 @@ func TestMarkCmdSuccessIntegration(t *testing.T) {
 	section := server.URL // Use URL as section key
 	h := getHealth(section)
 	h.mu.RLock()
-	assert.Greater(t, h.successDeviceCmd, uint64(0))
+	// Outside a collection the request only moves the raw request counter
+	assert.Greater(t, h.successAPICalls, uint64(0))
+	assert.Equal(t, uint64(0), h.successDeviceCmd)
+	h.mu.RUnlock()
+
+	// Inside a collection it is booked against that poll cycle
+	require.True(t, MarkCollectionStart(section))
+	_, err = nutanix.makeRequestWithParams("", "GET", "test", RequestParams{})
+	require.NoError(t, err)
+	MarkCollectionEnd(section, true, 50*time.Millisecond)
+
+	h.mu.RLock()
+	assert.Equal(t, uint64(2), h.successAPICalls)
+	assert.Equal(t, uint64(1), h.successDeviceCmd)
 	assert.Greater(t, h.totalSuccessCmdExecDurationUS, uint64(0))
+	assert.GreaterOrEqual(t, h.totalSuccessCollectionDurationUS, h.totalSuccessCmdExecDurationUS)
 	h.mu.RUnlock()
 }
 
@@ -73,8 +87,22 @@ func TestMarkCmdFailureIntegration(t *testing.T) {
 	section := server.URL
 	h := getHealth(section)
 	h.mu.RLock()
-	assert.Greater(t, h.failureDeviceCmd, uint64(0))
+	assert.Greater(t, h.failedAPICalls, uint64(0))
+	assert.Equal(t, uint64(0), h.failureDeviceCmd)
+	h.mu.RUnlock()
+
+	// A collection whose only request fails is a failed collection, and its query
+	// time is booked in the same bucket as its collection time
+	require.True(t, MarkCollectionStart(section))
+	_, err = nutanix.makeRequestWithParams("", "GET", "test", RequestParams{})
+	assert.Error(t, err)
+	MarkCollectionEnd(section, true, 50*time.Millisecond)
+
+	h.mu.RLock()
+	assert.Equal(t, uint64(1), h.failureDeviceCmd)
+	assert.Equal(t, uint64(1), h.failedCollections)
 	assert.Greater(t, h.totalFailureCmdExecDurationUS, uint64(0))
+	assert.GreaterOrEqual(t, h.totalFailureCollectionDurationUS, h.totalFailureCmdExecDurationUS)
 	h.mu.RUnlock()
 }
 
@@ -256,7 +284,7 @@ func TestConcurrentAPIRequests(t *testing.T) {
 	section := server.URL
 	h := getHealth(section)
 	h.mu.RLock()
-	assert.Equal(t, uint64(numRequests), h.successDeviceCmd)
+	assert.Equal(t, uint64(numRequests), h.successAPICalls)
 	h.mu.RUnlock()
 }
 
@@ -275,23 +303,30 @@ func TestHealthMetricsIntegration(t *testing.T) {
 
 	nutanix := NewNutanix(server.URL, "user", "pass", 5)
 
-	// Make several requests to generate health metrics
+	// Make several requests within one collection to generate health metrics
+	section := server.URL
+	require.True(t, MarkCollectionStart(section))
 	for i := 0; i < 5; i++ {
 		_, err := nutanix.makeRequestWithParams("", "GET", "test", RequestParams{})
 		require.NoError(t, err)
 	}
+	MarkCollectionEnd(section, true, 100*time.Millisecond)
 
 	// Verify all health metrics are properly updated
-	section := server.URL
 	h := getHealth(section)
 	h.mu.RLock()
 
-	assert.Equal(t, uint64(5), h.successDeviceCmd)
+	assert.Equal(t, uint64(5), h.successAPICalls)
+	assert.Equal(t, uint64(0), h.failedAPICalls)
+	// Five requests, one poll cycle: one device command
+	assert.Equal(t, uint64(1), h.successDeviceCmd)
 	assert.Equal(t, uint64(0), h.failureDeviceCmd)
+	assert.Equal(t, uint64(1), h.totalPollCycles)
 	assert.Equal(t, uint64(0), h.errConnTimeout)
 	assert.Equal(t, uint64(0), h.errDNSFailure)
 	assert.Equal(t, uint64(0), h.errException)
 	assert.Greater(t, h.totalSuccessCmdExecDurationUS, uint64(0))
+	assert.GreaterOrEqual(t, h.totalSuccessCollectionDurationUS, h.totalSuccessCmdExecDurationUS)
 	assert.Equal(t, uint64(0), h.totalFailureCmdExecDurationUS)
 
 	h.mu.RUnlock()
