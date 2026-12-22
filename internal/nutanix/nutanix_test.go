@@ -331,3 +331,40 @@ func TestHealthMetricsIntegration(t *testing.T) {
 
 	h.mu.RUnlock()
 }
+
+// A client with collection accounting switched off, as the health-only cluster UUID
+// lookup uses, must not join a collection running for the same section.
+func TestClientWithoutCollectionAccounting(t *testing.T) {
+	healthMu.Lock()
+	healthBySection = make(map[string]*ExporterHealth)
+	healthMu.Unlock()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(10 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"uuid": "cluster-uuid-123"}`))
+	}))
+	defer server.Close()
+
+	section := server.URL
+
+	// a data collection is running for this section
+	require.True(t, MarkCollectionStart(section))
+
+	// meanwhile a health scrape resolves the cluster UUID
+	healthAPI := NewNutanix(server.URL, "user", "pass", 5)
+	healthAPI.SetCollectionAccounting(false)
+	uuid, err := healthAPI.GetClusterUUID()
+	require.NoError(t, err)
+	assert.Equal(t, "cluster-uuid-123", uuid)
+
+	MarkCollectionEnd(section, true, 40*time.Millisecond)
+
+	h := getHealth(section)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	assert.Equal(t, uint64(1), h.successAPICalls, "the lookup is counted per call")
+	assert.Equal(t, uint64(0), h.totalSuccessCmdExecDurationUS, "but not as query time of the collection")
+	assert.Equal(t, uint64(1), h.successDeviceCmd)
+	assert.Equal(t, uint64(40000), h.totalSuccessCollectionDurationUS)
+}

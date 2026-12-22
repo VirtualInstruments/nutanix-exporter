@@ -186,6 +186,10 @@ func main() {
 					// Create Nutanix API client and try to get cluster UUID
 					log.Infof("Host: %s", *nutanixURL)
 					tempAPI := nutanix.NewNutanix(*nutanixURL, *nutanixUser, *nutanixPassword, maxParallelReq)
+					// This lookup belongs to the health scrape, not to any device
+					// collection: keep it out of the accounting of a data collection
+					// that may be running for the same section right now.
+					tempAPI.SetCollectionAccounting(false)
 					clusterUUIDValue, err := tempAPI.GetClusterUUID()
 					if err != nil {
 						log.Debugf("Failed to get cluster UUID for health metrics: %v", err)

@@ -42,6 +42,31 @@ type Nutanix struct {
 	maxParallelRequests int
 	httpClient          *http.Client
 	httpClientOnce      sync.Once
+
+	// collectionAccounting says whether this client's requests belong to the device
+	// collection of their section. It is false for clients that only serve a health
+	// scrape, so their requests never join a collection started by another scrape.
+	collectionAccounting bool
+}
+
+// SetCollectionAccounting controls whether this client's requests are booked against
+// the section's open device collection. Turn it off for requests made outside a
+// collection, such as the cluster UUID lookup behind a health-only scrape.
+func (g *Nutanix) SetCollectionAccounting(enabled bool) {
+	g.collectionAccounting = enabled
+}
+
+// markCmd records the outcome of one request against the section's health state.
+func (g *Nutanix) markCmd(start time.Time, success bool) {
+	end := time.Now()
+	switch {
+	case !g.collectionAccounting:
+		MarkCmdOutOfBand(g.url, start, end, success)
+	case success:
+		MarkCmdSuccess(g.url, start, end)
+	default:
+		MarkCmdFailure(g.url, start, end)
+	}
 }
 
 func (g *Nutanix) makeV1Request(reqType string, action string, params url.Values) (*http.Response, error) {
@@ -116,7 +141,7 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 			IncException(g.url)
 			SetLastError(g.url, fmt.Sprintf("Failed to connect to '%s': %s", g.url, err.Error()))
 		}
-		MarkCmdFailure(g.url, start, time.Now())
+		g.markCmd(start, false)
 		return nil, err
 	}
 
@@ -137,22 +162,23 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 		default:
 			SetLastError(g.url, fmt.Sprintf("HTTP error %d from '%s': %s", resp.StatusCode, g.url, resp.Status))
 		}
-		MarkCmdFailure(g.url, start, time.Now())
+		g.markCmd(start, false)
 		return nil, fmt.Errorf("error status received")
 	}
 
 	// Clear any previous error on success
 	ClearLastError(g.url)
-	MarkCmdSuccess(g.url, start, time.Now())
+	g.markCmd(start, true)
 	return resp, nil
 }
 
 func NewNutanix(url, username, password string, maxParallelReq int) *Nutanix {
 	nu := Nutanix{
-		url:                 url,
-		username:            username,
-		password:            password,
-		maxParallelRequests: maxParallelReq,
+		url:                  url,
+		username:             username,
+		password:             password,
+		maxParallelRequests:  maxParallelReq,
+		collectionAccounting: true,
 	}
 	if nu.maxParallelRequests <= 0 {
 		nu.maxParallelRequests = MAX_PARALLEL_REQUESTS_DEFAULT

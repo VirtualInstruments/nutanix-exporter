@@ -724,3 +724,62 @@ func TestAllSectionsHealthCollector(t *testing.T) {
 	assert.Equal(t, len(healthDescs)-1, perSection["section1"])
 	assert.Equal(t, len(healthDescs)-1, perSection["section2"])
 }
+
+// A health scrape's cluster UUID lookup is not part of any device collection. If a
+// data collection for the same section happens to be running, that lookup must not
+// lend it query time, decide whether it failed, or clear its error-free flag.
+func TestOutOfBandRequestsStayOutOfCollectionAccounting(t *testing.T) {
+	t.Run("time and error-free flag are untouched", func(t *testing.T) {
+		resetHealth()
+		section := "test-section"
+
+		MarkCollectionStart(section)
+		base := time.Now()
+		MarkCmdSuccess(section, base, base.Add(30*time.Millisecond))
+		// health scrape resolving the cluster UUID, and failing at it
+		MarkCmdOutOfBand(section, base, base.Add(90*time.Millisecond), false)
+		MarkCollectionEnd(section, true, 100*time.Millisecond)
+
+		h := getHealth(section)
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		assert.Equal(t, uint64(30000), h.totalSuccessCmdExecDurationUS, "the lookup's 90ms must not be booked as collection query time")
+		assert.Equal(t, uint64(1), h.successfulPCCallNoErrors, "a failed lookup elsewhere does not make this collection faulty")
+		assert.Equal(t, uint64(1), h.successAPICalls)
+		assert.Equal(t, uint64(1), h.failedAPICalls, "the lookup is still visible per call")
+	})
+
+	t.Run("cannot rescue an all-failed collection", func(t *testing.T) {
+		resetHealth()
+		section := "test-section"
+
+		MarkCollectionStart(section)
+		base := time.Now()
+		for i := 0; i < 4; i++ {
+			MarkCmdFailure(section, base, base.Add(20*time.Millisecond))
+		}
+		// health scrape whose lookup happens to succeed
+		MarkCmdOutOfBand(section, base, base.Add(5*time.Millisecond), true)
+		MarkCollectionEnd(section, true, 60*time.Millisecond)
+
+		h := getHealth(section)
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		assert.Equal(t, uint64(1), h.failureDeviceCmd, "every request of the collection failed")
+	})
+
+	t.Run("no collection open", func(t *testing.T) {
+		resetHealth()
+		section := "test-section"
+
+		base := time.Now()
+		MarkCmdOutOfBand(section, base, base.Add(10*time.Millisecond), true)
+
+		h := getHealth(section)
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		assert.Equal(t, uint64(1), h.successAPICalls)
+		assert.Equal(t, uint64(0), h.totalPollCycles)
+		assert.Equal(t, uint64(0), h.successDeviceCmd)
+	})
+}

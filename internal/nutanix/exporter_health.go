@@ -278,30 +278,48 @@ func MarkCollectionEnd(section string, success bool, duration time.Duration) {
 }
 
 // MarkCmdSuccess records one successful HTTP request to Prism, given the wall-clock
-// window it occupied.
+// window it occupied, and books it against the section's open collection.
 func MarkCmdSuccess(section string, start, end time.Time) {
-	h := getHealth(section)
-	h.mu.Lock()
-	h.successAPICalls++
-	if h.collectionActive {
-		h.inFlightSuccessReq++
-		h.trackRequestLocked(start, end)
-	}
-	h.mu.Unlock()
+	markCmd(section, start, end, true, true)
 }
 
 // MarkCmdFailure records one failed HTTP request to Prism. Its time is tracked
 // exactly like a successful one, so no query time is ever left out of the
 // collection it belongs to.
 func MarkCmdFailure(section string, start, end time.Time) {
+	markCmd(section, start, end, false, true)
+}
+
+// MarkCmdOutOfBand records an HTTP request that is not part of a device collection,
+// such as the cluster UUID lookup behind a health scrape. It is counted in the
+// per-call totals only: a collection that happens to be running for the same section
+// belongs to a different scrape, and must not take on this request's query time, nor
+// have its success or error accounting decided by it.
+func MarkCmdOutOfBand(section string, start, end time.Time, success bool) {
+	markCmd(section, start, end, success, false)
+}
+
+func markCmd(section string, start, end time.Time, success, inCollection bool) {
 	h := getHealth(section)
 	h.mu.Lock()
-	h.failedAPICalls++
-	if h.collectionActive {
-		h.inFlightFailureReq++
-		h.trackRequestLocked(start, end)
+	defer h.mu.Unlock()
+
+	if success {
+		h.successAPICalls++
+	} else {
+		h.failedAPICalls++
 	}
-	h.mu.Unlock()
+
+	if !inCollection || !h.collectionActive {
+		return
+	}
+
+	if success {
+		h.inFlightSuccessReq++
+	} else {
+		h.inFlightFailureReq++
+	}
+	h.trackRequestLocked(start, end)
 }
 
 // trackRequestLocked remembers a request window for the open collection. The caller
