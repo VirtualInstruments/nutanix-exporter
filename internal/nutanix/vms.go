@@ -334,12 +334,16 @@ func NewVmsCollector(_api *Nutanix, collectvmnics bool) *VmsExporter {
 
 func (e *VmsExporter) DescribeNicsParallel(ch chan<- *prometheus.Desc) {
 	var wg sync.WaitGroup
+	var guard panicGuard
 	// Create a buffered channel to limit concurrent Describe calls
 	semaphore := make(chan struct{}, e.api.maxParallelRequests)
 	for vmUUID, networkExporter := range e.networkExporters {
 		wg.Add(1)
 		go func(vmUUID string, exporter *VMNicsExporter) {
 			defer wg.Done()
+			// Nothing above this goroutine can recover it, so it recovers itself and
+			// hands the panic to the guard.
+			defer guard.recoverWorker("vm nic metrics for vm UUID " + vmUUID)
 			semaphore <- struct{}{}        // Acquire a token
 			defer func() { <-semaphore }() // Release the token
 			log.Debugf("Describing vm nic metrics for vm UUID: %s", vmUUID)
@@ -347,4 +351,5 @@ func (e *VmsExporter) DescribeNicsParallel(ch chan<- *prometheus.Desc) {
 		}(vmUUID, networkExporter)
 	}
 	wg.Wait()
+	guard.raise()
 }

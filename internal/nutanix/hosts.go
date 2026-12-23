@@ -367,12 +367,16 @@ func NewHostsCollector(_api *Nutanix, collecthostnics bool) *HostsExporter {
 
 func (e *HostsExporter) DescribeNicsParallel(ch chan<- *prometheus.Desc) {
 	var wg sync.WaitGroup
+	var guard panicGuard
 	// Create a buffered channel to limit concurrent Describe calls
 	semaphore := make(chan struct{}, e.api.maxParallelRequests)
 	for hostUUID, networkExporter := range e.networkExporters {
 		wg.Add(1)
 		go func(hostUUID string, exporter *HostNicsExporter) {
 			defer wg.Done()
+			// Nothing above this goroutine can recover it, so it recovers itself and
+			// hands the panic to the guard.
+			defer guard.recoverWorker("host nic metrics for host UUID " + hostUUID)
 			semaphore <- struct{}{}        // Acquire a token
 			defer func() { <-semaphore }() // Release the token
 			log.Debugf("Describing host nic metrics for host UUID: %s", hostUUID)
@@ -380,4 +384,5 @@ func (e *HostsExporter) DescribeNicsParallel(ch chan<- *prometheus.Desc) {
 		}(hostUUID, networkExporter)
 	}
 	wg.Wait()
+	guard.raise()
 }
