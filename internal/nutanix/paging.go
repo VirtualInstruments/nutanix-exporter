@@ -49,14 +49,8 @@ func (g *Nutanix) fetchAllPagesV2(action string, baseParams url.Values) ([]inter
 	page := 1
 	for {
 		baseParams.Set("page", fmt.Sprintf("%d", page))
-		resp, err := g.makeV2Request("GET", action, baseParams)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
 		var result map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := g.decodeV2Request(action, baseParams, &result); err != nil {
 			return nil, err
 		}
 
@@ -106,14 +100,8 @@ func (g *Nutanix) fetchAllPagesV1(action string, baseParams url.Values) ([]inter
 	page := 1
 	for {
 		baseParams.Set("page", fmt.Sprintf("%d", page))
-		resp, err := g.makeV1Request("GET", action, baseParams)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
 		var result map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := g.decodeV1Request(action, baseParams, &result); err != nil {
 			return nil, err
 		}
 

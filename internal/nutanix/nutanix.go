@@ -236,6 +236,30 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 	return resp, nil
 }
 
+// decodeV1Request and decodeV2Request perform one request and decode its body, then
+// release it. Pagination loops call these per page: the body a request returns is
+// buffered (see makeRequestWithParams), so holding every page's response until the
+// whole inventory has been fetched would keep each raw page in memory alongside the
+// decoded entities. Scoping the close to one page lets a finished page be reclaimed
+// before the next one is fetched.
+func (g *Nutanix) decodeV1Request(action string, params url.Values, v interface{}) error {
+	return decodeResponse(g.makeV1Request("GET", action, params))(v)
+}
+
+func (g *Nutanix) decodeV2Request(action string, params url.Values, v interface{}) error {
+	return decodeResponse(g.makeV2Request("GET", action, params))(v)
+}
+
+func decodeResponse(resp *http.Response, err error) func(v interface{}) error {
+	return func(v interface{}) error {
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		return json.NewDecoder(resp.Body).Decode(v)
+	}
+}
+
 func NewNutanix(url, username, password string, maxParallelReq int) *Nutanix {
 	nu := Nutanix{
 		url:                  url,

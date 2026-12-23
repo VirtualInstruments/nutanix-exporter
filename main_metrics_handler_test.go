@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -228,7 +229,8 @@ func TestMetricsHandlerPanicIsAFailedCollection(t *testing.T) {
 	require.NotPanics(t, func() {
 		handler(rec, httptest.NewRequest(http.MethodGet, "/metrics?section="+section, nil))
 	})
-	assert.NotContains(t, rec.Body.String(), "nutanix_cluster", "the collector that panicked produced nothing")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code,
+		"a panicking collector is reported to the registry, so the scrape fails rather than serving a partial 200")
 
 	health := scrapeHealth(t, handler, section)
 	assert.Equal(t, float64(1), health["nutanix_exporter_TotalPollCycles_C"])
@@ -295,4 +297,69 @@ func TestStatusRecorder(t *testing.T) {
 			assert.Equal(t, tc.ok, rec.ok())
 		})
 	}
+}
+
+// routedStub answers each path with whatever route returns for it.
+func routedStub(t *testing.T, route func(path string) string) *httptest.Server {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(route(r.URL.Path)))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// A NIC worker runs in a goroutine the collector spawns, which is a level deeper than
+// safeCollector reaches: a panic there used to kill the exporter outright.
+func TestMetricsHandlerNicWorkerPanicIsContained(t *testing.T) {
+	const hostsBody = `{"entities":[{"id":"host-id-1","uuid":"host-uuid-1","cluster_uuid":"cluster-uuid-1","name":"h1","hostName":"h1","stats":{},"usageStats":{},"ha_memory_reserved_bytes":1024}],"metadata":{"count":1,"page":1,"endIndex":1,"grandTotalEntities":1,"totalEntities":1,"startIndex":0,"end_index":1,"grand_total_entities":1,"total_entities":1,"start_index":0}}`
+
+	server := routedStub(t, func(path string) string {
+		switch {
+		case strings.Contains(path, "nics"):
+			// the NIC worker asserts "stats" to a map
+			return `[{"uuid":"nic-1","stats":"not-a-map"}]`
+		case strings.Contains(path, "/hosts"):
+			return hostsBody
+		default:
+			return clusterBody
+		}
+	})
+
+	section := server.URL
+	conf := clusterOnly(server.URL, "user", "pass")
+	conf.Collect["hosts"] = true
+	conf.Collect["hostnics"] = true
+	handler := metricsHandler(map[string]cluster{section: conf})
+
+	rec := httptest.NewRecorder()
+	require.NotPanics(t, func() {
+		handler(rec, httptest.NewRequest(http.MethodGet, "/metrics?section="+section, nil))
+	})
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+	health := scrapeHealth(t, handler, section)
+	assert.Equal(t, float64(1), health["nutanix_exporter_TotalPollCycles_C"])
+	assert.Equal(t, float64(0), health["nutanix_exporter_SuccessDeviceCommand_C"], "the exporter survived, and said the cycle failed")
+	assert.Equal(t, float64(1), health["nutanix_exporter_FailureDeviceCommand_C"])
+}
+
+// A write that fails part-way leaves the status at 200 while delivering nothing.
+func TestStatusRecorderTracksWriteErrors(t *testing.T) {
+	rec := &statusRecorder{ResponseWriter: failingWriter{httptest.NewRecorder()}}
+
+	_, err := rec.Write([]byte("metrics"))
+	require.Error(t, err)
+	assert.Equal(t, http.StatusOK, rec.status, "the status still looks fine")
+	assert.False(t, rec.ok(), "but nothing reached the client, so the scrape did not succeed")
+}
+
+type failingWriter struct {
+	http.ResponseWriter
+}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("client hung up")
 }

@@ -115,28 +115,56 @@ func main() {
 // top of a goroutine the HTTP handler never sees: no recover in the handler can
 // catch it and the whole process dies, losing every health counter it had. The only
 // place a recover works is inside the collector, which is what this wrapper adds.
-// A collector that panicked has not collected, so it also reports the cycle failed.
+// A collector that panicked has not collected, so the wrapper also reports the cycle
+// failed and hands the registry an error, which turns the scrape into a 500. Serving
+// 200 with whatever was gathered before the panic would be worse than failing: the
+// translator would read a short entity list as entities having disappeared.
 type safeCollector struct {
 	prometheus.Collector
 	name      string
 	onFailure func()
+
+	mu  sync.Mutex
+	err error
 }
 
-func (c safeCollector) Describe(ch chan<- *prometheus.Desc) {
-	defer c.recoverPanic("Describe")
+func (c *safeCollector) Describe(ch chan<- *prometheus.Desc) {
+	// recover() only reports a panic when the deferred function calls it itself, so
+	// the recovered value is passed on rather than recovered a frame deeper.
+	defer func() { c.handlePanic("Describe", recover()) }()
 	c.Collector.Describe(ch)
 }
 
-func (c safeCollector) Collect(ch chan<- prometheus.Metric) {
-	defer c.recoverPanic("Collect")
+func (c *safeCollector) Collect(ch chan<- prometheus.Metric) {
+	// A collector whose Describe panicked is registered as an unchecked collector, so
+	// Collect still runs and is where the error reaches the registry either way.
+	defer func() {
+		c.handlePanic("Collect", recover())
+		if err := c.failure(); err != nil {
+			ch <- prometheus.NewInvalidMetric(prometheus.NewInvalidDesc(err), err)
+		}
+	}()
 	c.Collector.Collect(ch)
 }
 
-func (c safeCollector) recoverPanic(phase string) {
-	if p := recover(); p != nil {
-		log.Errorf("Panic in %s of the %s collector: %v", phase, c.name, p)
-		c.onFailure()
+func (c *safeCollector) handlePanic(phase string, p interface{}) {
+	if p == nil {
+		return
 	}
+
+	log.Errorf("Panic in %s of the %s collector: %v", phase, c.name, p)
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = fmt.Errorf("%s collector panicked in %s: %v", c.name, phase, p)
+	}
+	c.mu.Unlock()
+	c.onFailure()
+}
+
+func (c *safeCollector) failure() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
 }
 
 // statusRecorder remembers the status code written to a response so the handler can
@@ -144,7 +172,8 @@ func (c safeCollector) recoverPanic(phase string) {
 // gather with a 500 and no panic, which otherwise looked exactly like a success.
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status   int
+	writeErr error
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
@@ -158,13 +187,20 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	if s.status == 0 {
 		s.status = http.StatusOK
 	}
-	return s.ResponseWriter.Write(b)
+	n, err := s.ResponseWriter.Write(b)
+	if err != nil && s.writeErr == nil {
+		// promhttp can return normally after a failed write - a client that hung up
+		// mid-body, say - leaving a 200 status on a response that delivered nothing.
+		s.writeErr = err
+	}
+	return n, err
 }
 
-// ok reports whether the response carries a non-error status. A handler that wrote
-// nothing leaves status at zero, which net/http turns into 200.
+// ok reports whether the metrics actually reached the client: the response has to
+// carry a non-error status and to have been written without error. A handler that
+// wrote nothing leaves status at zero, which net/http turns into 200.
 func (s *statusRecorder) ok() bool {
-	return s.status == 0 || (s.status >= 200 && s.status < 400)
+	return s.writeErr == nil && (s.status == 0 || (s.status >= 200 && s.status < 400))
 }
 
 // metricsHandler serves /metrics for the given configuration. It is built here rather
@@ -379,7 +415,7 @@ func metricsHandler(config map[string]cluster) http.HandlerFunc {
 		}
 		register := func(name string, c prometheus.Collector) {
 			log.Debugf("Register %s", name)
-			registry.MustRegister(safeCollector{
+			registry.MustRegister(&safeCollector{
 				Collector: c,
 				name:      name,
 				onFailure: func() { collectorFailed.Store(true) },
