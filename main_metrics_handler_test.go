@@ -238,26 +238,46 @@ func TestMetricsHandlerPanicIsAFailedCollection(t *testing.T) {
 	assert.Equal(t, float64(1), health["nutanix_exporter_FailureDeviceCommand_C"])
 }
 
+// one snapshot as Prism returns it; two of these in a page carry the same labels
+const snapshotEntity = `{"uuid":"snapshot-uuid-1","snapshot_name":"snap-1","vm_uuid":"vm-uuid-1","created_time":1,` +
+	`"vm_create_spec":{"name":"vm-1"}}`
+
 // A failed gather is answered by promhttp with a 500 and no panic at all, which is
-// why the handler reads the status back rather than assuming success.
+// why the handler reads the status back rather than assuming success. A page that
+// repeats an entity produces one: the collector publishes the same metric twice and
+// the registry refuses the result, while every request to the device succeeded - so
+// nothing but the status written tells this cycle apart from a clean one.
 func TestMetricsHandlerErrorStatusIsAFailedCollection(t *testing.T) {
-	server, _ := prismStub(t, clusterBody)
+	duplicateSnapshots := `{"entities":[` + snapshotEntity + `,` + snapshotEntity + `]}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/snapshots") {
+			_, _ = w.Write([]byte(duplicateSnapshots))
+			return
+		}
+		_, _ = w.Write([]byte(clusterBody))
+	}))
+	defer server.Close()
+
 	section := server.URL
 	conf := clusterOnly(server.URL, "user", "pass")
+	conf.Collect["cluster"] = false
+	conf.Collect["snapshots"] = true
 	handler := metricsHandler(map[string]cluster{section: conf})
 
-	// an overlapping scrape is the error status the handler can produce on its own
 	rec := httptest.NewRecorder()
-	handler(rec, httptest.NewRequest(http.MethodGet, "/metrics?section="+section, nil))
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotPanics(t, func() {
+		handler(rec, httptest.NewRequest(http.MethodGet, "/metrics?section="+section, nil))
+	})
+	require.Equal(t, http.StatusInternalServerError, rec.Code,
+		"a gather the registry refused is served as a 500, so the scrape delivered no metrics")
 
 	health := scrapeHealth(t, handler, section)
-	require.Equal(t, float64(1), health["nutanix_exporter_SuccessDeviceCommand_C"])
-
-	// and a 5xx written during the scrape must not be booked as a success
-	statusRec := &statusRecorder{ResponseWriter: httptest.NewRecorder()}
-	statusRec.WriteHeader(http.StatusInternalServerError)
-	assert.False(t, statusRec.ok())
+	assert.Equal(t, float64(1), health["nutanix_exporter_TotalPollCycles_C"])
+	assert.Equal(t, float64(0), health["nutanix_exporter_SuccessDeviceCommand_C"],
+		"the device answered every request, but the scrape served an error status")
+	assert.Equal(t, float64(1), health["nutanix_exporter_FailureDeviceCommand_C"])
 }
 
 func TestMetricsHandlerUnknownSectionIsAFailedCollection(t *testing.T) {

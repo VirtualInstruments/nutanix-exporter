@@ -500,3 +500,44 @@ func TestBodyTransferIsCountedAsQueryTime(t *testing.T) {
 	assert.Less(t, avgOverhead, float64(bodyDelay/time.Microsecond),
 		"a slow body must not show up as response processing time")
 }
+
+// A device that sends its headers in time and then stalls part way through the body
+// fails after Do has already returned, in the body read. That is the same connection
+// timeout: booked as a generic exception instead, a whole failure mode - a Prism that
+// answers but never finishes a large page - left ErrorPCNoDataConnectionTimeout_C at
+// zero and showed up only as an unexplained exception.
+func TestBodyReadTimeoutIsCountedAsAConnectionTimeout(t *testing.T) {
+	healthMu.Lock()
+	healthBySection = make(map[string]*ExporterHealth)
+	healthMu.Unlock()
+
+	stalled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"entities":[`))
+		w.(http.Flusher).Flush() // the headers and a first chunk are in
+		<-stalled                // and the rest of the body never arrives
+	}))
+	defer func() {
+		close(stalled)
+		server.Close()
+	}()
+
+	n := NewNutanix(server.URL, "user", "pass", 5)
+	// The client is built lazily, so filling it in here wins the sync.Once: the real
+	// HTTP_TIMEOUT is 10s and this test has no reason to wait for it.
+	n.httpClientOnce.Do(func() { n.httpClient = &http.Client{Timeout: 250 * time.Millisecond} })
+
+	resp, err := n.makeRequestWithParams("", "GET", "test", RequestParams{})
+	require.Error(t, err, "the body transfer was cut short by the client timeout")
+	assert.Nil(t, resp)
+	assert.True(t, isTimeoutError(err), "net/http reports a timed-out body read as a timeout: %v", err)
+
+	h := getHealth(server.URL)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	assert.Equal(t, uint64(1), h.errConnTimeout, "a stalled body transfer is a connection timeout")
+	assert.Equal(t, uint64(0), h.errException, "and not a generic exception")
+	assert.Equal(t, uint64(1), h.failedAPICalls, "and the request itself failed")
+}

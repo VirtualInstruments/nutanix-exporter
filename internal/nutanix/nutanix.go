@@ -14,8 +14,10 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -106,6 +108,18 @@ func (g *Nutanix) markCmd(start time.Time, success bool) {
 	}
 }
 
+// isTimeoutError reports whether err is a timeout, whichever stage of the request it
+// came from. net/http reports a client timeout as a net.Error whose Timeout is true,
+// including the one that cuts short a body transfer, where the text match alone is
+// not enough: that error reads "context deadline exceeded ... while reading body".
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "timeout")
+}
+
 func (g *Nutanix) makeV1Request(reqType string, action string, params url.Values) (*http.Response, error) {
 	return g.makeRequestWithParams(PRISM_API_PATH_VERSION_V1, reqType, action, RequestParams{params: params})
 }
@@ -171,7 +185,7 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 	if err != nil {
 		log.Errorf("failed to execute request; error=%v\n", err)
 		// heuristics for health and detailed error messages
-		if strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		if isTimeoutError(err) {
 			g.incConnTimeout()
 			g.setLastError("Connection timeout - device '%s' not responding. Check network connectivity and ensure the Prism Central is accessible.", g.url)
 		} else if strings.Contains(strings.ToLower(err.Error()), "no such host") {
@@ -223,8 +237,18 @@ func (g *Nutanix) makeRequestWithParams(versionPath, reqType, action string, p R
 	resp.Body.Close()
 	if readErr != nil {
 		log.Errorf("failed to read response body; error=%v\n", readErr)
-		g.incException()
-		g.setLastError("Failed to read response from '%s': %s", g.url, readErr.Error())
+		// Do returns as soon as the headers are in, so a device that sends headers
+		// within HTTP_TIMEOUT and then stalls mid-body fails here rather than above.
+		// That is the same connection timeout and is counted as one: booked as a
+		// generic exception instead, a stalled transfer left
+		// ErrorPCNoDataConnectionTimeout_C at zero and hid the real failure mode.
+		if isTimeoutError(readErr) {
+			g.incConnTimeout()
+			g.setLastError("Connection timeout - device '%s' stopped responding while sending the response body. Check network connectivity and ensure the Prism Central is accessible.", g.url)
+		} else {
+			g.incException()
+			g.setLastError("Failed to read response from '%s': %s", g.url, readErr.Error())
+		}
 		g.markCmd(start, false)
 		return nil, readErr
 	}
